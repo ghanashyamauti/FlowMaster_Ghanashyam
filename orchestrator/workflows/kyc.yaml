@@ -1,0 +1,17 @@
+name: KYC Pipeline
+description: Pune fintech KYC workflow - Verify ID then Credit Check
+
+steps:
+  - id: verify_id
+    service: verification-service
+    topic: start_verification
+    result_topic: verification_result
+    compensate_topic: compensate_verification
+    description: Verify user identity document
+
+  - id: credit_check
+    service: credit-service
+    topic: start_credit_check
+    result_topic: credit_result
+    compensate_topic: compensate_credit_check
+    description: Check user credit score
