@@ -1,45 +1,56 @@
-const { Kafka } = require('kafkajs');
+// PDF Requirement 1: Credit microservice — communicates ONLY via Kafka
+// PDF Requirement 3: "deliberately implement a failure scenario"
+const { Kafka, logLevel } = require('kafkajs');
 
-const kafka    = new Kafka({ clientId: 'credit-service', brokers: ['localhost:9092'] });
-const consumer = kafka.consumer({ groupId: 'credit-group' });
+const kafka = new Kafka({
+  clientId: 'credit-service',
+  brokers: ['localhost:9092'],
+  logLevel: logLevel.ERROR,
+  retry: { initialRetryTime: 1000, retries: 10 },
+});
+
+const consumer = kafka.consumer({
+  groupId: 'credit-group',
+  sessionTimeout: 30000,
+  heartbeatInterval: 3000,
+  rebalanceTimeout: 60000,
+});
 const producer = kafka.producer();
 
-// Idempotency set
+// Idempotency — track processed messages in memory
 const processed = new Set();
 
 async function main() {
   await producer.connect();
+  console.log('[Credit] Producer connected');
+
   await consumer.connect();
+  console.log('[Credit] Consumer connected');
 
   await consumer.subscribe({ topic: 'start_credit_check', fromBeginning: false });
-
-  console.log('[Credit] Service running and listening...');
-  console.log('[Credit] NOTE: Credit check is set to FAIL to demo rollback');
-  console.log('[Credit] Change `success = false` to `true` to test happy path\n');
 
   await consumer.run({
     eachMessage: async ({ topic, message }) => {
       const data = JSON.parse(message.value.toString());
 
-      // ── IDEMPOTENCY CHECK ──────────────────────────────────────────────────
+      // Idempotency check
       const key = `${topic}:${data.workflowId}`;
       if (processed.has(key)) {
-        console.log(`[Credit] Duplicate message ignored for ${data.workflowId}`);
+        console.log(`[Credit] Duplicate ignored: ${data.workflowId}`);
         return;
       }
       processed.add(key);
 
-      // ── HANDLE: Check credit score ─────────────────────────────────────────
-      console.log(`\n[Credit] Checking credit for workflow ${data.workflowId}`);
-      console.log(`[Credit] User:`, data.userData);
+      console.log(`\n[Credit] Checking credit for user: ${data.userData?.userId}`);
 
-      // Simulate processing delay
+      // Simulate credit check processing (~300ms)
       await sleep(300);
 
-      // ⚠️  DELIBERATELY SET TO FALSE to demonstrate the rollback / compensation flow
-      // This is what the PDF specifically asks for:
-      // "You must deliberately implement a failure scenario"
-      // Change to `true` to test the happy (success) path
+      // ─────────────────────────────────────────────────────────────────
+      // PDF REQUIREMENT: "deliberately implement a failure scenario"
+      // This is set to FALSE to demonstrate rollback / compensation
+      // Change to TRUE to test the happy path (workflow completes)
+      // ─────────────────────────────────────────────────────────────────
       const success = false;
 
       await producer.send({
@@ -54,16 +65,22 @@ async function main() {
         }],
       });
 
-      console.log(`[Credit] Result sent: ${success ? 'APPROVED' : 'REJECTED — rollback will trigger'}`);
+      if (success) {
+        console.log('[Credit] Result: APPROVED ✔');
+      } else {
+        console.log('[Credit] Result: REJECTED ✘ — orchestrator will trigger rollback');
+      }
     },
   });
+
+  console.log('\n[Credit] Service running and listening...');
+  console.log('[Credit] success = false  →  triggers rollback (PDF requirement)');
+  console.log('[Credit] Change to true   →  happy path (workflow completes)\n');
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 main().catch(err => {
-  console.error('[Credit] Fatal error:', err);
+  console.error('[Credit] Fatal error:', err.message);
   process.exit(1);
 });

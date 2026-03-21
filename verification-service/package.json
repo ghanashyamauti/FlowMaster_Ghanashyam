@@ -1,11 +1,8 @@
 {
   "name": "verification-service",
   "version": "1.0.0",
+  "description": "FlowMaster Verification Microservice",
   "main": "index.js",
-  "scripts": {
-    "start": "node index.js"
-  },
-  "dependencies": {
-    "kafkajs": "^2.2.4"
-  }
+  "scripts": { "start": "node index.js" },
+  "dependencies": { "kafkajs": "^2.2.4" }
 }

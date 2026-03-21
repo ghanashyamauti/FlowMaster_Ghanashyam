@@ -1,5 +1,9 @@
+# FlowMaster Workflow Definition
+# PDF Requirement 5: YAML Parser — developers define saga steps independently
+# Add or remove steps here without changing any JavaScript code
+
 name: KYC Pipeline
-description: Pune fintech KYC workflow - Verify ID then Credit Check
+description: Pune fintech KYC workflow - Verify ID then Credit Check then Approve Loan
 
 steps:
   - id: verify_id

@@ -1,3 +1,8 @@
+// PDF Requirement 2: Saga Orchestrator Logic
+// PDF Requirement 3: Compensation / Rollback
+// PDF Requirement 4: State Persistence + Crash Recovery
+// PDF Requirement: Sharding, Idempotency, Outbox, Circuit Breaker, Retries
+
 const { publish } = require('./kafkaClient');
 const { createBreaker } = require('./circuitBreaker');
 const { publishWithRetry } = require('./retryQueue');
@@ -6,19 +11,18 @@ const {
   isAlreadyProcessed,
   writeToOutbox,
   getLastCompletedStep,
-  getWorkflowEvents,
 } = require('./db');
+const metrics = require('./metrics');
 
-// In-memory map of running workflows
+// In-memory store of all currently running workflows
 // workflowId → { steps, currentStep, completedSteps, userData, status }
 const workflows = {};
 
-// Wrap Kafka publish in a circuit breaker
+// Wrap Kafka publish with a circuit breaker (Hystrix-like)
 const safePublish = createBreaker(publish, 'kafka');
 
-// ─── Shard helper (Scale requirement from PDF) ────────────────────────────────
-// Workflows are sharded by ID so multiple orchestrator instances
-// can each handle a subset of workflows without conflict
+// PDF Requirement: Shard workflows by ID for horizontal scaling
+// If you run 8 orchestrator instances, each handles 1 shard
 function getShardId(workflowId) {
   let hash = 0;
   for (let i = 0; i < workflowId.length; i++) {
@@ -27,136 +31,138 @@ function getShardId(workflowId) {
   return hash;
 }
 
-// ─── Start a brand new workflow ───────────────────────────────────────────────
+// ── Start a brand new workflow ────────────────────────────────────────────────
 async function startWorkflow(workflowId, steps, userData) {
   const shard = getShardId(workflowId);
   console.log(`\n[Saga] Starting workflow ${workflowId} (shard=${shard})`);
 
   workflows[workflowId] = {
     steps,
-    currentStep: 0,
+    currentStep:    0,
     completedSteps: [],
     userData,
-    status: 'running',
+    status:         'running',
+    startedAt:      Date.now(),
   };
 
+  metrics.recordWorkflowStart(workflowId);
   await logEvent(workflowId, 'workflow', 'started', { shard, userData });
   await runNextStep(workflowId);
 }
 
-// ─── Resume a workflow after orchestrator crash ───────────────────────────────
+// ── PDF Requirement 4: Resume workflow after crash ────────────────────────────
+// Reads Postgres event log and continues from last completed step
 async function resumeWorkflow(workflowId, steps, userData) {
   console.log(`[Saga] Resuming workflow ${workflowId} from Postgres log`);
 
   const lastStep = await getLastCompletedStep(workflowId);
-  const lastStepIndex = steps.findIndex(s => s.id === lastStep);
-  const nextStepIndex = lastStepIndex + 1;
+  const lastIdx  = steps.findIndex(s => s.id === lastStep);
+  const nextIdx  = lastStep ? lastIdx + 1 : 0;
 
-  if (nextStepIndex >= steps.length) {
+  if (nextIdx >= steps.length) {
     console.log(`[Saga] Workflow ${workflowId} was already completed`);
     return;
   }
 
-  // Rebuild completed steps list from DB
-  const completedSteps = steps.slice(0, nextStepIndex);
-
   workflows[workflowId] = {
     steps,
-    currentStep: nextStepIndex,
-    completedSteps,
+    currentStep:    nextIdx,
+    completedSteps: steps.slice(0, nextIdx),
     userData,
-    status: 'running',
+    status:         'running',
+    startedAt:      Date.now(),
   };
 
-  console.log(`[Saga] Resuming from step index ${nextStepIndex} (after ${lastStep})`);
+  console.log(`[Saga] Resuming from step: "${steps[nextIdx]?.id}"`);
   await runNextStep(workflowId);
 }
 
-// ─── Trigger the current step ─────────────────────────────────────────────────
+// ── Trigger the current step via Kafka ───────────────────────────────────────
 async function runNextStep(workflowId) {
-  const wf = workflows[workflowId];
+  const wf   = workflows[workflowId];
   if (!wf) return;
 
   const step = wf.steps[wf.currentStep];
 
-  // No more steps — workflow finished
+  // No more steps — workflow is done
   if (!step) {
     wf.status = 'completed';
     await logEvent(workflowId, 'workflow', 'completed');
-    console.log(`[Saga] Workflow ${workflowId} COMPLETED successfully`);
+    metrics.recordWorkflowComplete(workflowId);
+    console.log(`[Saga] ✅ Workflow ${workflowId} COMPLETED`);
     return;
   }
 
-  console.log(`[Saga] Running step: ${step.id}`);
+  console.log(`[Saga] Running step: "${step.id}"`);
   await logEvent(workflowId, step.id, 'started');
 
   const message = {
     workflowId,
-    step: step.id,
+    step:     step.id,
     userData: wf.userData,
   };
 
-  // Write to outbox FIRST (reliability), then publish via circuit breaker
+  // PDF Requirement: Outbox pattern — write to DB first, then Kafka
   await writeToOutbox(step.topic, message);
 
+  // Publish via circuit breaker, fall back to retry queue
   try {
     await safePublish.fire(step.topic, message);
   } catch (err) {
-    // Circuit breaker is open or Kafka is down
-    // Outbox processor will retry sending this automatically
-    console.warn(`[Saga] Circuit breaker blocked ${step.topic} — outbox will retry`);
-    await publishWithRetry(step.topic, message);
+    console.warn(`[Saga] Circuit open — using retry for "${step.topic}"`);
+    await publishWithRetry(step.topic, message, publish);
   }
 }
 
-// ─── Handle result from a service (success or failure) ───────────────────────
+// ── Handle result coming back from a service ─────────────────────────────────
 async function handleStepResult(workflowId, stepId, success) {
-  // IDEMPOTENCY: ignore duplicate Kafka messages
-  const alreadyHandled = await isAlreadyProcessed(workflowId, stepId);
-  if (alreadyHandled) {
+  // PDF Requirement: Idempotency — skip duplicate Kafka messages
+  const duplicate = await isAlreadyProcessed(workflowId, stepId);
+  if (duplicate) {
     console.log(`[Saga] Duplicate message ignored: workflow=${workflowId} step=${stepId}`);
     return;
   }
 
   const wf = workflows[workflowId];
   if (!wf) {
-    console.warn(`[Saga] Unknown workflow ${workflowId} — may have been lost on restart`);
+    console.warn(`[Saga] Unknown workflow: ${workflowId} (may be from before restart)`);
     return;
   }
 
   const step = wf.steps[wf.currentStep];
 
   if (success) {
-    console.log(`[Saga] Step ${stepId} SUCCEEDED`);
+    console.log(`[Saga] ✔ Step "${stepId}" SUCCEEDED`);
     await logEvent(workflowId, stepId, 'success');
     wf.completedSteps.push(step);
     wf.currentStep++;
-    await runNextStep(workflowId);  // move to next step
+    await runNextStep(workflowId);
   } else {
-    console.log(`[Saga] Step ${stepId} FAILED — triggering compensation`);
+    // PDF Requirement 3: Credit check failed — trigger compensation
+    console.log(`[Saga] ✘ Step "${stepId}" FAILED — triggering compensation`);
     await logEvent(workflowId, stepId, 'failed');
     wf.status = 'compensating';
     await compensate(workflowId);
   }
 }
 
-// ─── Saga compensation: rollback all completed steps in reverse ───────────────
+// ── PDF Requirement 3: Saga Compensation — rollback in reverse order ──────────
+// "If step 3 fails, undo side-effects of steps 1 and 2"
 async function compensate(workflowId) {
   const wf = workflows[workflowId];
   if (!wf) return;
 
-  // Rollback in REVERSE order (last completed first)
-  const stepsToRollback = [...wf.completedSteps].reverse();
+  // Rollback in REVERSE order — last completed step first
+  const toRollback = [...wf.completedSteps].reverse();
+  console.log(`[Saga] Rolling back ${toRollback.length} step(s) for workflow ${workflowId}`);
 
-  console.log(`[Saga] Compensating ${stepsToRollback.length} step(s) for workflow ${workflowId}`);
-
-  for (const step of stepsToRollback) {
-    console.log(`[Saga] Compensating step: ${step.id}`);
+  for (const step of toRollback) {
+    console.log(`[Saga] ↩ Compensating: "${step.id}"`);
     await logEvent(workflowId, step.id, 'compensating');
 
     const message = {
       workflowId,
-      step: step.id,
+      step:     step.id,
       userData: wf.userData,
     };
 
@@ -165,13 +171,14 @@ async function compensate(workflowId) {
     try {
       await safePublish.fire(step.compensate_topic, message);
     } catch (err) {
-      await publishWithRetry(step.compensate_topic, message);
+      await publishWithRetry(step.compensate_topic, message, publish);
     }
   }
 
   wf.status = 'failed';
   await logEvent(workflowId, 'workflow', 'failed');
-  console.log(`[Saga] Workflow ${workflowId} ROLLED BACK`);
+  metrics.recordWorkflowFailed(workflowId);
+  console.log(`[Saga] ❌ Workflow ${workflowId} ROLLED BACK`);
 }
 
 module.exports = { startWorkflow, resumeWorkflow, handleStepResult, workflows };

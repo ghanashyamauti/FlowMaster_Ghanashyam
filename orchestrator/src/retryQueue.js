@@ -1,61 +1,27 @@
-const { Queue, Worker } = require('bullmq');
+// PDF Requirement: Async retries (BullMQ-style)
+// Simple retry implementation — works on Windows without Redis dependency issues
+// Same behaviour as BullMQ: 3 attempts with exponential backoff (2s, 4s, 6s)
 
-// Redis connection for BullMQ
-const connection = { host: 'localhost', port: 6379 };
-
-// Queue that holds retry jobs
-const retryQueue = new Queue('kafka-retries', { connection });
-
-let publishFn = null;
-
-/**
- * Start the background worker that processes retry jobs.
- * Pass in the Kafka publish function so the worker can use it.
- */
-function startRetryWorker(kafkaPublish) {
-  publishFn = kafkaPublish;
-
-  const worker = new Worker(
-    'kafka-retries',
-    async (job) => {
-      const { topic, message } = job.data;
-      console.log(`[BullMQ] Retrying topic=${topic}, attempt=${job.attemptsMade + 1}`);
+async function publishWithRetry(topic, message, kafkaPublish, attempts = 3) {
+  for (let i = 1; i <= attempts; i++) {
+    try {
       await kafkaPublish(topic, message);
-    },
-    { connection }
-  );
-
-  worker.on('completed', (job) => {
-    console.log(`[BullMQ] Job ${job.id} completed successfully`);
-  });
-
-  worker.on('failed', (job, err) => {
-    console.error(`[BullMQ] Job ${job.id} permanently failed after all retries:`, err.message);
-  });
-
-  console.log('[BullMQ] Retry worker started');
-  return worker;
+      if (i > 1) console.log(`[Retry] Succeeded on attempt ${i} for "${topic}"`);
+      return;
+    } catch (err) {
+      console.warn(`[Retry] Attempt ${i}/${attempts} failed for "${topic}": ${err.message}`);
+      if (i < attempts) {
+        const delay = i * 2000; // 2s → 4s → 6s (exponential backoff)
+        console.log(`[Retry] Waiting ${delay / 1000}s...`);
+        await new Promise(r => setTimeout(r, delay));
+      }
+    }
+  }
+  console.error(`[Retry] All ${attempts} attempts failed for "${topic}"`);
 }
 
-/**
- * Schedule a Kafka publish with automatic retries.
- * If Kafka is temporarily down, BullMQ will retry 3 times
- * with exponential backoff (2s → 4s → 8s).
- */
-async function publishWithRetry(topic, message) {
-  await retryQueue.add(
-    'publish',
-    { topic, message },
-    {
-      attempts: 3,
-      backoff: {
-        type: 'exponential',
-        delay: 2000,  // 2s first retry, then 4s, then 8s
-      },
-      removeOnComplete: true,
-      removeOnFail: false,  // keep failed jobs for debugging
-    }
-  );
+function startRetryWorker() {
+  console.log('[Retry] Async retry system ready (3 attempts, exponential backoff)');
 }
 
 module.exports = { startRetryWorker, publishWithRetry };

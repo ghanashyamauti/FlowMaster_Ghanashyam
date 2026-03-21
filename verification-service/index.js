@@ -1,45 +1,57 @@
-const { Kafka } = require('kafkajs');
+// PDF Requirement 1: Verification microservice — communicates ONLY via Kafka
+// PDF Requirement 3: Handles compensate_verification for rollback
+const { Kafka, logLevel } = require('kafkajs');
 
-const kafka    = new Kafka({ clientId: 'verification-service', brokers: ['localhost:9092'] });
-const consumer = kafka.consumer({ groupId: 'verification-group' });
+const kafka = new Kafka({
+  clientId: 'verification-service',
+  brokers: ['localhost:9092'],
+  logLevel: logLevel.ERROR,
+  retry: { initialRetryTime: 1000, retries: 10 },
+});
+
+const consumer = kafka.consumer({
+  groupId: 'verification-group',
+  sessionTimeout: 30000,
+  heartbeatInterval: 3000,
+  rebalanceTimeout: 60000,
+});
 const producer = kafka.producer();
 
-// Simulate a database of processed workflows for idempotency
+// Idempotency — track processed messages in memory
 const processed = new Set();
 
 async function main() {
   await producer.connect();
+  console.log('[Verification] Producer connected');
+
   await consumer.connect();
+  console.log('[Verification] Consumer connected');
 
-  // Subscribe to both the work topic AND the compensation topic
-  await consumer.subscribe({ topic: 'start_verification',    fromBeginning: false });
+  // Subscribe to BOTH work topic and compensation topic
+  await consumer.subscribe({ topic: 'start_verification',      fromBeginning: false });
   await consumer.subscribe({ topic: 'compensate_verification', fromBeginning: false });
-
-  console.log('[Verification] Service running and listening...');
 
   await consumer.run({
     eachMessage: async ({ topic, message }) => {
       const data = JSON.parse(message.value.toString());
 
-      // ── IDEMPOTENCY CHECK ──────────────────────────────────────────────────
+      // Idempotency check — ignore duplicate messages
       const key = `${topic}:${data.workflowId}`;
       if (processed.has(key)) {
-        console.log(`[Verification] Duplicate message ignored for ${data.workflowId}`);
+        console.log(`[Verification] Duplicate ignored: ${data.workflowId}`);
         return;
       }
       processed.add(key);
 
-      // ── HANDLE: Verify user ID ─────────────────────────────────────────────
+      // ── Handle: verify user ID ──────────────────────────────────────────
       if (topic === 'start_verification') {
-        console.log(`\n[Verification] Verifying ID for workflow ${data.workflowId}`);
-        console.log(`[Verification] User:`, data.userData);
+        console.log(`\n[Verification] Verifying ID for user: ${data.userData?.userId}`);
 
-        // Simulate verification logic — always passes in this demo
-        // In a real system: call a government API, check a database, etc.
-        const success = true;
-
-        // Small delay to simulate real processing time
+        // Simulate verification processing time (~200ms)
         await sleep(200);
+
+        // Always passes in demo — in real system: call govt API, check DB
+        const success = true;
 
         // Send result back to orchestrator via Kafka
         await producer.send({
@@ -49,32 +61,32 @@ async function main() {
               workflowId: data.workflowId,
               step:       'verify_id',
               success,
-              message:    success ? 'ID verified successfully' : 'ID verification failed',
+              message:    'ID verified successfully',
             }),
           }],
         });
 
-        console.log(`[Verification] Result sent: ${success ? 'PASSED' : 'FAILED'}`);
+        console.log(`[Verification] Result sent: ${success ? 'PASSED ✔' : 'FAILED ✘'}`);
       }
 
-      // ── HANDLE: Compensation (rollback) ────────────────────────────────────
-      // Orchestrator sends this if a LATER step (credit check) fails
+      // ── Handle: compensation / rollback ─────────────────────────────────
+      // PDF Requirement 3: "undo or flag the previous successful step"
       if (topic === 'compensate_verification') {
-        console.log(`\n[Verification] ROLLBACK received for workflow ${data.workflowId}`);
-
-        // In a real system: mark the user as un-verified, delete records, etc.
-        console.log(`[Verification] Rolling back ID verification for user:`, data.userData?.userId);
-        console.log(`[Verification] Rollback complete`);
+        console.log(`\n[Verification] ↩ ROLLBACK for workflow: ${data.workflowId}`);
+        console.log(`[Verification] Undoing ID verification for: ${data.userData?.userId}`);
+        // In real system: delete verification record from DB
+        // mark user status as "unverified" in your database
+        console.log(`[Verification] Rollback complete ✔`);
       }
     },
   });
+
+  console.log('\n[Verification] Service running and listening...\n');
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 main().catch(err => {
-  console.error('[Verification] Fatal error:', err);
+  console.error('[Verification] Fatal error:', err.message);
   process.exit(1);
 });

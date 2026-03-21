@@ -1,16 +1,23 @@
-const { Kafka } = require('kafkajs');
+// PDF Requirement 1 & 6: Services communicate ONLY via Kafka — no direct HTTP
+const { Kafka, logLevel } = require('kafkajs');
 
 const kafka = new Kafka({
   clientId: 'orchestrator',
   brokers: ['localhost:9092'],
+  logLevel: logLevel.ERROR,
   retry: {
-    initialRetryTime: 300,
-    retries: 8,
+    initialRetryTime: 1000,
+    retries: 10,
   },
 });
 
 const producer = kafka.producer();
-const consumer = kafka.consumer({ groupId: 'orchestrator-group' });
+const consumer = kafka.consumer({
+  groupId: 'orchestrator-group',
+  sessionTimeout: 30000,
+  heartbeatInterval: 3000,
+  rebalanceTimeout: 60000,
+});
 
 async function connectKafka() {
   await producer.connect();
@@ -23,7 +30,7 @@ async function publish(topic, message) {
     topic,
     messages: [{ value: JSON.stringify(message) }],
   });
-  console.log(`[Kafka] Published to ${topic}:`, message);
+  console.log(`[Kafka] Published → "${topic}"`);
 }
 
 async function subscribe(topics, handler) {
@@ -32,10 +39,15 @@ async function subscribe(topics, handler) {
   }
   await consumer.run({
     eachMessage: async ({ topic, message }) => {
-      const data = JSON.parse(message.value.toString());
-      await handler(topic, data);
+      try {
+        const data = JSON.parse(message.value.toString());
+        await handler(topic, data);
+      } catch (err) {
+        console.error('[Kafka] Message error:', err.message);
+      }
     },
   });
+  console.log('[Kafka] Listening on:', topics);
 }
 
 module.exports = { connectKafka, publish, subscribe };
